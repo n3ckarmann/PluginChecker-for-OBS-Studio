@@ -12,6 +12,8 @@ struct RemovalPlan {
 	QStringList files;   // files to move
 	QStringList cleanup; // folders to remove afterwards if they are empty
 	QString backupRoot;  // e.g. <config>/plugin_config/obs-plugin-checker/removed
+	QString modulesJson; // OBS's plugin manager list (<config>/plugin_manager/modules.json)
+	QString moduleName;  // the plugin's entry in that list (module file name without extension)
 };
 
 /* Replaces a plugin's files with the ones from a release ZIP (see plugin-updater). */
@@ -26,6 +28,8 @@ struct UpdatePlan {
 	QString jobDir; // job folder with the extracted ZIP; scripts and backup go here too
 	QList<UpdateFile> files;
 	QStringList ignored; // ZIP entries that do not belong to the plugin, relative paths
+	QStringList retire;  // old files that go into the backup without a replacement (move to the OBS 33 layout)
+	QStringList cleanup; // old folders to remove afterwards if they are empty
 };
 
 struct RemovalResult {

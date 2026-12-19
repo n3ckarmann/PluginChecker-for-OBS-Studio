@@ -11,6 +11,8 @@
 #include <QRegularExpression>
 #include <QSet>
 
+#include <obs-module.h>
+
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -84,6 +86,20 @@ QString installed_binary(const PluginEntry &e)
 }
 #endif
 
+#ifdef _WIN32
+enum class Layout { Flat, ProgramDataOld, Obs33 };
+
+/* The folder that holds the module DLL tells the layout. */
+Layout layout_of(const QString &binDir)
+{
+	if (binDir.endsWith("/obs-plugins/64bit", Qt::CaseInsensitive))
+		return Layout::Flat; // obs-plugins/64bit + data/obs-plugins/<name>
+	if (binDir.endsWith("/bin/64bit", Qt::CaseInsensitive))
+		return Layout::ProgramDataOld; // <name>/bin/64bit + <name>/data
+	return Layout::Obs33; // <name>/<name>.dll + <name>/data
+}
+#endif
+
 QString fail(const QString &jobDir, const char *key)
 {
 	QDir(jobDir).removeRecursively();
@@ -153,27 +169,72 @@ QString prepare_update(const PluginEntry &e, const QByteArray &zip, const QStrin
 		if (read_pe(path).exports.contains("obs_module_load"))
 			modules.append(path);
 	}
+	/* where the installed plugin lives */
+	const QString installed = installed_binary(e);
+	if (installed.isEmpty() || e.dataPath.isEmpty())
+		return fail(jobDir, "Update.NotInstalled");
+	QString tgtBin = QFileInfo(installed).absolutePath();
+	QString tgtData = QDir::cleanPath(QFileInfo(e.dataPath).absoluteFilePath());
+	const QStringList roots = removable_roots();
+
+	/* Some ZIPs carry the plugin in more than one layout (DistroAV 6.2.2: old flat layout and OBS 33
+	 * layout side by side). OBS 33 and later get the OBS 33 layout, as OBS intends: the plugin moves to
+	 * <plugins>/<name>/ and its old files go into the backup. Older OBS keep the layout already in use. */
+	bool migrate = false;
+	if (modules.size() > 1) {
+		auto with_layout = [&modules](Layout l) {
+			QStringList r;
+			for (const QString &m : modules)
+				if (layout_of(QFileInfo(m).absolutePath()) == l)
+					r.append(m);
+			return r;
+		};
+		const Layout current = layout_of(tgtBin);
+		QStringList obs33 = with_layout(Layout::Obs33);
+		if ((obs_get_version() >> 24) >= 33 && current != Layout::Obs33 && obs33.size() == 1 &&
+		    QFileInfo(QFileInfo(obs33.first()).absolutePath()).fileName().compare(e.name, Qt::CaseInsensitive) == 0) {
+			modules = obs33;
+			migrate = true;
+		} else if (QStringList same = with_layout(current); same.size() == 1) {
+			modules = same;
+		}
+	}
+	if (migrate) {
+		const QString newRoot = obs_is_portable()
+						? obs_install_root() + "/plugins"
+						: qEnvironmentVariable("ProgramData", "C:/ProgramData") + "/obs-studio/plugins";
+		tgtBin = QDir::cleanPath(newRoot + "/" + e.name);
+		tgtData = tgtBin + "/data";
+		if (!inside_any(tgtBin, roots))
+			return fail(jobDir, "Update.OutsideObs");
+		/* the plugin's own old files, not its settings and not helper DLLs other plugins need */
+		const QString settings = obs_user_config_dir() + "/plugin_config";
+		for (const QString &file : e.files)
+			if (QFileInfo(file).isFile() && inside_any(file, roots) && !inside(file, settings) &&
+			    !e.sharedFiles.contains(file, Qt::CaseInsensitive) && !inside(file, tgtBin))
+				plan.retire.append(QDir::cleanPath(QFileInfo(file).absoluteFilePath()));
+		if (QFileInfo(e.location).isDir())
+			plan.cleanup << e.location;
+		plan.cleanup << e.dataPath;
+	}
 	if (modules.size() != 1)
 		return fail(jobDir, modules.isEmpty() ? "Update.NoModule" : "Update.Ambiguous");
 
 	const QString srcBin = QFileInfo(modules.first()).absolutePath();
 	QString srcData;
-	if (srcBin.endsWith("/obs-plugins/64bit", Qt::CaseInsensitive))
-		srcData = QDir::cleanPath(srcBin + "/../../data/obs-plugins/" + e.name); // flat layout
-	else if (srcBin.endsWith("/bin/64bit", Qt::CaseInsensitive))
-		srcData = QDir::cleanPath(srcBin + "/../../data"); // old ProgramData layout
-	else
-		srcData = srcBin + "/data"; // OBS 33 layout
+	switch (layout_of(srcBin)) {
+	case Layout::Flat:
+		srcData = QDir::cleanPath(srcBin + "/../../data/obs-plugins/" + e.name);
+		break;
+	case Layout::ProgramDataOld:
+		srcData = QDir::cleanPath(srcBin + "/../../data");
+		break;
+	case Layout::Obs33:
+		srcData = srcBin + "/data";
+		break;
+	}
 	if (!QFileInfo(srcData).isDir() || !inside(srcData, staging))
 		srcData.clear();
-
-	/* where the installed plugin lives */
-	const QString installed = installed_binary(e);
-	if (installed.isEmpty() || e.dataPath.isEmpty())
-		return fail(jobDir, "Update.NotInstalled");
-	const QString tgtBin = QFileInfo(installed).absolutePath();
-	const QString tgtData = QDir::cleanPath(QFileInfo(e.dataPath).absoluteFilePath());
-	const QStringList roots = removable_roots();
 
 	auto add = [&](const QString &source, const QString &target) -> bool {
 		if (!inside_any(target, roots))

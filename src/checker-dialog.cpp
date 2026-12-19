@@ -843,6 +843,8 @@ bool CheckerDialog::removePlugin(const PluginEntry &e)
 	plan.plugin = e.name;
 	plan.files = move;
 	plan.backupRoot = backupRoot;
+	plan.modulesJson = obs_user_config_dir() + "/plugin_manager/modules.json";
+	plan.moduleName = e.name;
 	if (QFileInfo(e.location).isDir())
 		plan.cleanup << e.location;
 	if (!e.dataPath.isEmpty())
@@ -958,6 +960,8 @@ void CheckerDialog::confirmUpdate(const PluginEntry &e, const QByteArray &zip)
 		new QListWidgetItem((f.replaces ? T("Update.Replaced") : T("Update.New")) + "   " + display_path(f.target),
 				    list);
 	}
+	for (const QString &file : plan.retire)
+		new QListWidgetItem(T("Update.Retired") + "   " + display_path(file), list);
 	for (const QString &ignored : plan.ignored)
 		new QListWidgetItem(T("Update.Ignored") + "   " + QDir::toNativeSeparators(ignored), list);
 
@@ -967,6 +971,9 @@ void CheckerDialog::confirmUpdate(const PluginEntry &e, const QByteArray &zip)
 					  .arg(plan.files.size() - replaced)
 					  .arg(plan.ignored.size()),
 				  &dialog);
+	if (!plan.retire.isEmpty() && !plan.files.isEmpty())
+		summary->setText(summary->text() + "\n\n" +
+				 T("Update.MovesLayout").arg(display_path(QFileInfo(plan.files.first().target).absolutePath())));
 	summary->setWordWrap(true);
 	auto note = new QLabel(digestLine + "\n" + T("Update.Note").arg(display_path(plan.jobDir)), &dialog);
 	note->setWordWrap(true);
