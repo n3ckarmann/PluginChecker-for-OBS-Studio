@@ -56,6 +56,10 @@ using PathPairs = QList<QPair<QString, QString>>;
 struct FileOps {
 	PathPairs moves;
 	QStringList cleanup; // folders to remove if they end up empty
+	/* OBS 32+ remembers every plugin it ever loaded in modules.json and lists the ones that are gone
+	 * as "Missing". After a removal the entry goes too, but only if every file could be moved. */
+	QString modulesJson;
+	QString forgetModule;
 };
 
 #ifdef _WIN32
@@ -87,17 +91,17 @@ QString ps_script(const FileOps &ops, const QString &logFile, qint64 waitPid)
 	s += "$ErrorActionPreference = 'Continue'\n";
 	if (waitPid > 0)
 		s += QString("Wait-Process -Id %1 -ErrorAction SilentlyContinue\nStart-Sleep -Seconds 2\n").arg(waitPid);
-	s += "$log = @()\n";
+	s += "$log = @()\n$failed = $false\n";
 	s += ps_pairs("moves", ops.moves) + ps_list("cleanup", ops.cleanup);
 	s += "foreach ($m in $moves) {\n"
 	     "  if (-not (Test-Path -LiteralPath $m[0])) { continue }\n"
-	     "  if (Test-Path -LiteralPath $m[1]) { $log += 'BELEGT  ' + $m[1]; continue }\n"
+	     "  if (Test-Path -LiteralPath $m[1]) { $log += 'BELEGT  ' + $m[1]; $failed = $true; continue }\n"
 	     "  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $m[1]) | Out-Null\n"
 	     "  try {\n"
 	     "    Move-Item -LiteralPath $m[0] -Destination $m[1] -ErrorAction Stop\n"
 	     "    $log += 'OK      ' + $m[0]\n"
 	     "  }\n"
-	     "  catch { $log += 'FEHLER  ' + $m[0] + '  ' + $_.Exception.Message }\n"
+	     "  catch { $log += 'FEHLER  ' + $m[0] + '  ' + $_.Exception.Message; $failed = $true }\n"
 	     "}\n"
 	     "foreach ($d in $cleanup) {\n"
 	     "  if (-not (Test-Path -LiteralPath $d)) { continue }\n"
@@ -105,6 +109,24 @@ QString ps_script(const FileOps &ops, const QString &logFile, qint64 waitPid)
 	     "    Where-Object { -not (Get-ChildItem -LiteralPath $_.FullName -Force) } | Remove-Item -Force\n"
 	     "  if (-not (Get-ChildItem -LiteralPath $d -Force)) { Remove-Item -LiteralPath $d -Force }\n"
 	     "}\n";
+	if (!ops.modulesJson.isEmpty() && !ops.forgetModule.isEmpty()) {
+		s += "$mj = " + ps_quote(QDir::toNativeSeparators(ops.modulesJson)) + "\n";
+		s += "$forget = " + ps_quote(ops.forgetModule) + "\n";
+		s += "if (-not $failed -and (Test-Path -LiteralPath $mj)) {\n"
+		     "  try {\n"
+		     "    $mods = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $mj -Raw -Encoding UTF8)\n"
+		     "    $all = @($mods | ForEach-Object { $_ })\n"
+		     "    $keep = @($all | Where-Object { $_.module_name -ne $forget })\n"
+		     "    if ($keep.Count -ne $all.Count) {\n"
+		     "      Remove-TypeData System.Array -ErrorAction SilentlyContinue  # else PS 5.1 can wrap arrays in {value, Count}\n"
+		     "      $json = ConvertTo-Json -InputObject $keep -Depth 5\n"
+		     "      [IO.File]::WriteAllText($mj, $json, (New-Object Text.UTF8Encoding $false))\n"
+		     "      $log += 'LISTE   ' + $mj + '  ' + $forget\n"
+		     "    }\n"
+		     "  }\n"
+		     "  catch { $log += 'FEHLER  ' + $mj + '  ' + $_.Exception.Message }\n"
+		     "}\n";
+	}
 	s += "$log | Set-Content -LiteralPath " + ps_quote(QDir::toNativeSeparators(logFile)) + " -Encoding UTF8\n";
 	return s;
 }
@@ -130,15 +152,47 @@ QString sh_script(const FileOps &ops, const QString &logFile, qint64 waitPid)
 	if (waitPid > 0)
 		s += QString("while kill -0 %1 2>/dev/null; do sleep 1; done\n").arg(waitPid);
 	s += "LOG=" + sh_quote(logFile) + "\n: > \"$LOG\"\n";
+	s += "FAILED=0\n";
 	s += "move() {\n"
 	     "  [ -e \"$1\" ] || return 0\n"
-	     "  if [ -e \"$2\" ]; then echo \"BELEGT  $2\" >> \"$LOG\"; return 0; fi\n"
-	     "  mkdir -p \"$(dirname \"$2\")\" && mv \"$1\" \"$2\" && echo \"OK      $1\" >> \"$LOG\" || echo \"FEHLER  $1\" >> \"$LOG\"\n"
+	     "  if [ -e \"$2\" ]; then echo \"BELEGT  $2\" >> \"$LOG\"; FAILED=1; return 0; fi\n"
+	     "  if mkdir -p \"$(dirname \"$2\")\" && mv \"$1\" \"$2\"; then echo \"OK      $1\" >> \"$LOG\"; else echo \"FEHLER  $1\" >> \"$LOG\"; FAILED=1; fi\n"
 	     "}\n";
 	for (const auto &m : ops.moves)
 		s += "move " + sh_quote(m.first) + " " + sh_quote(m.second) + "\n";
 	for (const QString &dir : ops.cleanup)
 		s += "[ -d " + sh_quote(dir) + " ] && find " + sh_quote(dir) + " -depth -type d -empty -delete\n";
+	if (!ops.modulesJson.isEmpty() && !ops.forgetModule.isEmpty()) {
+		/* no jq on a stock system: JavaScript for Automation on macOS, Python on Linux */
+		s += "MJ=" + sh_quote(ops.modulesJson) + "\nFORGET=" + sh_quote(ops.forgetModule) + "\n";
+		s += "if [ \"$FAILED\" = 0 ] && [ -f \"$MJ\" ]; then\n"
+		     "  if [ \"$(uname)\" = Darwin ]; then\n"
+		     "    osascript -l JavaScript - \"$MJ\" \"$FORGET\" >> \"$LOG\" 2>&1 <<'JS'\n"
+		     "ObjC.import('Foundation');\n"
+		     "function run(argv) {\n"
+		     "  var text = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);\n"
+		     "  var all = JSON.parse(ObjC.unwrap(text));\n"
+		     "  var keep = all.filter(function (m) { return m.module_name !== argv[1]; });\n"
+		     "  if (keep.length === all.length) return '';\n"
+		     "  $(JSON.stringify(keep, null, 4) + '\\n').writeToFileAtomicallyEncodingError(argv[0], true, $.NSUTF8StringEncoding, null);\n"
+		     "  return 'LISTE   ' + argv[0] + '  ' + argv[1];\n"
+		     "}\n"
+		     "JS\n"
+		     "  elif command -v python3 >/dev/null 2>&1; then\n"
+		     "    python3 - \"$MJ\" \"$FORGET\" >> \"$LOG\" 2>&1 <<'PY'\n"
+		     "import json, sys\n"
+		     "path, name = sys.argv[1], sys.argv[2]\n"
+		     "with open(path, encoding='utf-8') as f:\n"
+		     "    mods = json.load(f)\n"
+		     "keep = [m for m in mods if m.get('module_name') != name]\n"
+		     "if len(keep) != len(mods):\n"
+		     "    with open(path, 'w', encoding='utf-8') as f:\n"
+		     "        f.write(json.dumps(keep, indent=4, ensure_ascii=False) + '\\n')\n"
+		     "    print('LISTE   ' + path + '  ' + name)\n"
+		     "PY\n"
+		     "  fi\n"
+		     "fi\n";
+	}
 	return s;
 }
 #endif
@@ -193,6 +247,12 @@ RemovalResult schedule_removal(const RemovalPlan &plan)
 	}
 	run.cleanup = plan.cleanup;
 	undo.cleanup << result.backupDir + "/files";
+	if (!plan.modulesJson.isEmpty() && !plan.moduleName.isEmpty() && QFileInfo(plan.modulesJson).isFile()) {
+		/* a copy for the record; after a restore OBS adds the plugin to its list again by itself */
+		QFile::copy(plan.modulesJson, result.backupDir + "/modules.json");
+		run.modulesJson = plan.modulesJson;
+		run.forgetModule = plan.moduleName;
+	}
 
 	QString list;
 	for (const QString &file : plan.files)
@@ -215,20 +275,29 @@ RemovalResult schedule_update(const UpdatePlan &plan)
 	for (const UpdateFile &f : plan.files)
 		if (f.replaces)
 			run.moves.append({f.target, backup_path(plan.jobDir, f.target)});
+	for (const QString &file : plan.retire)
+		run.moves.append({file, backup_path(plan.jobDir, file)});
 	for (const UpdateFile &f : plan.files)
 		run.moves.append({f.source, f.target});
 	run.cleanup << plan.jobDir + "/new";
+	run.cleanup << plan.cleanup;
 
 	for (const UpdateFile &f : plan.files)
 		undo.moves.append({f.target, backup_path(plan.jobDir + "/undone", f.target)});
 	for (const UpdateFile &f : plan.files)
 		if (f.replaces)
 			undo.moves.append({backup_path(plan.jobDir, f.target), f.target});
+	for (const QString &file : plan.retire)
+		undo.moves.append({backup_path(plan.jobDir, file), file});
 	undo.cleanup << plan.jobDir + "/files";
+	if (!plan.retire.isEmpty() && !plan.files.isEmpty())
+		undo.cleanup << QFileInfo(plan.files.first().target).absolutePath(); // the new plugin folder, if empty
 
 	QString list;
 	for (const UpdateFile &f : plan.files)
 		list += (f.replaces ? "ERSETZT " : "NEU     ") + QDir::toNativeSeparators(f.target) + "\n";
+	for (const QString &file : plan.retire)
+		list += "ALT     " + QDir::toNativeSeparators(file) + "\n";
 	for (const QString &path : plan.ignored)
 		list += "IGNORIERT " + QDir::toNativeSeparators(path) + "\n";
 	write_text(plan.jobDir + "/files.txt", list);

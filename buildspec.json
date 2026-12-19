@@ -38,8 +38,8 @@
     },
     "name": "obs-plugin-checker",
     "displayName": "Plugin Checker",
-    "version": "0.1.6",
+    "version": "0.1.7",
     "author": "n3ckarmann",
-    "website": "https://github.com/n3ckarmann/OBSPluginChecker",
+    "website": "https://github.com/n3ckarmann/PluginChecker-for-OBS-Studio",
     "email": ""
 }
